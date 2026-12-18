@@ -2,6 +2,15 @@
   <img src="logo.svg" alt="DwarfStar logo" width="220">
 </p>
 
+> **About this fork.** This branch adds SSD streaming of the routed experts
+> for **Qwen4-35B-A3B on a single CUDA GPU**, so the Q4 model runs on a 16 GB
+> card: about 62–71 tokens/s of generation on an RTX 4080 SUPER, against
+> 2.2 tokens/s for upstream, with bit-identical logits.
+> See [Qwen4-35B SSD streaming on CUDA](docs/QWEN4_CUDA_SSD_STREAMING.md)
+> for usage, measurements and limits, and
+> [the changes against upstream](https://github.com/DontSleepFVK/ds4/compare/e87db23...qwen4-cuda-ssd-streaming).
+> Everything else is [antirez/ds4](https://github.com/antirez/ds4) unchanged.
+
 **DwarfStar** aims to be the best way to run a few excellent large
 language models on consumer hardware (that is, hardware that people
 can actually own). To reach this goal, we are building
