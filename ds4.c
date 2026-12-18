@@ -69,6 +69,8 @@
 #if defined(DS4_HAS_QWEN4_STREAM) && !defined(__APPLE__)
 #define DS4_QWEN4_STREAM_BACKEND_OK(b) ((b) == DS4_BACKEND_METAL || (b) == DS4_BACKEND_CUDA)
 int ds4_gpu_qwen4_cuda_vram_info(uint64_t *free_bytes, uint64_t *total_bytes);
+int ds4_gpu_qwen4_cuda_pin_host(void *ptr, uint64_t bytes);
+void ds4_gpu_qwen4_cuda_unpin_host(void *ptr);
 #else
 #define DS4_QWEN4_STREAM_BACKEND_OK(b) ((b) == DS4_BACKEND_METAL)
 #endif
@@ -48186,6 +48188,67 @@ static inline void argmax_f32_unrolled8_range(
     }
 }
 
+/* argmax_f32_unrolled8_range over logits[i] - bias[i], without materializing
+ * the difference: same values, same comparison order, same result. */
+static inline void argmax_f32_minus_unrolled8_range(
+        const float *logits,
+        const float *bias,
+        uint32_t     begin,
+        uint32_t     end,
+        int         *best,
+        float       *best_v) {
+    uint32_t i = begin;
+    int b0 = *best, b1 = *best, b2 = *best, b3 = *best;
+    int b4 = *best, b5 = *best, b6 = *best, b7 = *best;
+    float v0 = *best_v, v1 = *best_v, v2 = *best_v, v3 = *best_v;
+    float v4 = *best_v, v5 = *best_v, v6 = *best_v, v7 = *best_v;
+
+    while (end - i >= 8u) {
+        const float x0 = (logits[i + 0u] - bias[i + 0u]);
+        const float x1 = (logits[i + 1u] - bias[i + 1u]);
+        const float x2 = (logits[i + 2u] - bias[i + 2u]);
+        const float x3 = (logits[i + 3u] - bias[i + 3u]);
+        const float x4 = (logits[i + 4u] - bias[i + 4u]);
+        const float x5 = (logits[i + 5u] - bias[i + 5u]);
+        const float x6 = (logits[i + 6u] - bias[i + 6u]);
+        const float x7 = (logits[i + 7u] - bias[i + 7u]);
+        if (x0 > v0) { v0 = x0; b0 = (int)(i + 0u); }
+        if (x1 > v1) { v1 = x1; b1 = (int)(i + 1u); }
+        if (x2 > v2) { v2 = x2; b2 = (int)(i + 2u); }
+        if (x3 > v3) { v3 = x3; b3 = (int)(i + 3u); }
+        if (x4 > v4) { v4 = x4; b4 = (int)(i + 4u); }
+        if (x5 > v5) { v5 = x5; b5 = (int)(i + 5u); }
+        if (x6 > v6) { v6 = x6; b6 = (int)(i + 6u); }
+        if (x7 > v7) { v7 = x7; b7 = (int)(i + 7u); }
+        i += 8u;
+    }
+
+#define DS4_ARGMAX_MERGE_LANE(b, v) \
+    do { \
+        if ((v) > *best_v || ((v) == *best_v && (b) < *best)) { \
+            *best_v = (v); \
+            *best = (b); \
+        } \
+    } while (0)
+    DS4_ARGMAX_MERGE_LANE(b0, v0);
+    DS4_ARGMAX_MERGE_LANE(b1, v1);
+    DS4_ARGMAX_MERGE_LANE(b2, v2);
+    DS4_ARGMAX_MERGE_LANE(b3, v3);
+    DS4_ARGMAX_MERGE_LANE(b4, v4);
+    DS4_ARGMAX_MERGE_LANE(b5, v5);
+    DS4_ARGMAX_MERGE_LANE(b6, v6);
+    DS4_ARGMAX_MERGE_LANE(b7, v7);
+#undef DS4_ARGMAX_MERGE_LANE
+
+    for (; i < end; i++) {
+        const float v = logits[i] - bias[i];
+        if (v > *best_v) {
+            *best_v = v;
+            *best = (int)i;
+        }
+    }
+}
+
 static int sample_argmax_unrolled8(const float *logits, uint32_t n_vocab) {
     int best = 0;
     float best_v = DS4_NEG_INF;
@@ -65111,6 +65174,7 @@ struct ds4_session {
 #ifdef DS4_HAS_QWEN4_GPU
     ds4_qwen4_gpu_graph qwen4_graph;
     uint64_t qwen4_reserved_graph_bytes;
+    bool qwen4_logits_pinned;
     bool qwen4_graph_ready;
     int qwen4_slot;   /* -1 when the session holds private recurrent state */
     bool qwen4_rewound;
@@ -82299,7 +82363,24 @@ int ds4_session_create(ds4_session **out, ds4_engine *e, int ctx_size) {
         e->qwen4_session_bytes += memory.total_bytes;
         if (!s->qwen4_graph.owns_scratch) e->qwen4_arena_users++;
         s->prefill_cap = (uint32_t)ctx_size;
-        s->logits = xmalloc((size_t)DS4_N_VOCAB * sizeof(s->logits[0]));
+        s->logits = NULL;
+#if defined(DS4_HAS_QWEN4_STREAM) && !defined(__APPLE__)
+        /* Decode reads back 1 MiB of logits per token; page-locked memory
+         * lets that copy run at PCIe speed instead of through a bounce buffer. */
+        if (e->backend == DS4_BACKEND_CUDA && !getenv("DS4_QWEN4_NO_PIN_LOGITS")) {
+            const size_t bytes = ((size_t)DS4_N_VOCAB * sizeof(float) + 4095u) & ~(size_t)4095u;
+            void *p = NULL;
+            if (posix_memalign(&p, 4096, bytes) == 0) {
+                if (ds4_gpu_qwen4_cuda_pin_host(p, bytes)) {
+                    s->logits = p;
+                    s->qwen4_logits_pinned = true;
+                } else {
+                    free(p);
+                }
+            }
+        }
+#endif
+        if (!s->logits) s->logits = xmalloc((size_t)DS4_N_VOCAB * sizeof(s->logits[0]));
         s->sample_probs = xmalloc((size_t)DS4_N_VOCAB * sizeof(s->sample_probs[0]));
         if (!ds4_session_tp_register(s)) {
             ds4_session_free(s);
@@ -82729,6 +82810,9 @@ void ds4_session_free(ds4_session *s) {
     token_vec_free(&s->checkpoint);
     token_vec_free(&s->greedy_splitkv_segment);
     free(s->checkpoint_images);
+#if defined(DS4_HAS_QWEN4_STREAM) && !defined(__APPLE__)
+    if (s->qwen4_logits_pinned) ds4_gpu_qwen4_cuda_unpin_host(s->logits);
+#endif
     free(s->logits);
     free(s->presence_bias);
     free(s->penalized_logits);
@@ -86176,6 +86260,16 @@ int ds4_session_sample(ds4_session *s, float temperature, int top_k, float top_p
     if (!s || !s->checkpoint_valid || !s->logits) return -1;
     if (temperature <= 0.0f && s->presence_penalty == 0.0f && s->m5_argmax_valid) {
         return s->m5_argmax_tok;
+    }
+    /* Greedy with a presence penalty: one pass over logits and bias instead of
+     * writing the penalized copy and scanning it again (same token). */
+    static int fused = -1;
+    if (fused < 0) fused = !getenv("DS4_NO_FUSED_PENALTY_ARGMAX") && !getenv("DS4_CPU_DISABLE_UNROLLED_ARGMAX");
+    if (fused && temperature <= 0.0f && s->presence_penalty != 0.0f && s->presence_bias) {
+        int best = 0;
+        float best_v = DS4_NEG_INF;
+        argmax_f32_minus_unrolled8_range(s->logits, s->presence_bias, 0, DS4_N_VOCAB, &best, &best_v);
+        return best;
     }
     return sample_top_p_min_p(session_sampling_logits(s, s->logits, NULL, 0),
                               DS4_N_VOCAB, temperature, top_k,

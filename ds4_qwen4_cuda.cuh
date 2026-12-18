@@ -3686,4 +3686,15 @@ done:
     }
     return ret;
 }
+
+/* Page-lock a host buffer that decode reads back every token. */
+extern "C" int ds4_gpu_qwen4_cuda_pin_host(void *ptr, uint64_t bytes) {
+    if (cudaHostRegister(ptr, (size_t)bytes, cudaHostRegisterDefault) == cudaSuccess) return 1;
+    (void)cudaGetLastError();
+    return 0;
+}
+
+extern "C" void ds4_gpu_qwen4_cuda_unpin_host(void *ptr) {
+    if (cudaHostUnregister(ptr) != cudaSuccess) (void)cudaGetLastError();
+}
 #endif /* !DS4_ROCM_BUILD */
