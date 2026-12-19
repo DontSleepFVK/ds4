@@ -52,6 +52,12 @@ The host needs enough RAM to keep the routed experts in the page cache
   token, after the last layer is queued, the host reads the counters and
   promotes up to 48 hot experts into slots on a side stream
   (`DS4_QWEN4_ZC_PROMOTE`).
+- **Missing experts copied first.** In zero-copy decode, the selected
+  experts that are not in the cache are copied into a VRAM staging area by
+  the same kernel that resolves their addresses, with 16-byte loads spread
+  over the whole GPU; the expert kernels then read VRAM only. Same bytes,
+  same arithmetic. When nothing is missing the kernel exits at once
+  (`DS4_QWEN4_ZC_FETCH=0` restores the direct reads over PCIe).
 - **Decode, host path** (`DS4_QWEN4_ZC=0`). The host reads the router
   selection by polling mapped memory, copies the misses into slots and runs
   the unchanged resident kernels with the arenas as expert tensors.
@@ -161,6 +167,46 @@ CLI, the command of the first table, 1000 tokens, two runs per side
 alternated: 56.9 and 57.2 t/s without `--mtp`, 82.5 and 80.7 with it, same
 text byte for byte. `--mtp-draft 2` gives no further gain.
 
+### Missing experts copied first
+
+Same machine and command as the first table, `DS4_QWEN4_ZC_FETCH=0`
+(before) against the default (after). Order fixed in advance: after,
+before, before, after.
+
+| | Before t/s | After t/s |
+|---|---|---|
+| CLI, 1000 tokens | 56.30 / 56.34 | 62.48 / 64.65 (+12.9%) |
+| CLI, 1000 tokens, `--mtp` | 81.02 | 80.84 |
+| `ds4-bench` sweep above, generation at 2048 / 6144 / 10240 / 14336 | 68.1 / 70.3 / 75.0 / 73.6 | 69.5 / 69.2 / 73.3 / 73.7 |
+
+The text is identical in every run and the frontier logits are
+bit-identical; `make cuda-regression` and `ds4_test --server`,
+`--long-context`, `--tool-call-quality` pass. The gain depends on how many
+experts miss the cache: about 9% of them in the CLI run, fewer in the
+`ds4-bench` sweep, whose differences are within noise. With `--mtp` the
+verification steps use the host path, so the copy does not apply.
+
+### Smaller GPUs and a cold page cache (simulated)
+
+CLI, 1000 tokens, same command. Smaller cards are simulated by reserving
+VRAM with `DS4_QWEN4_CUDA_RESERVE_GB`, so the expert cache gets what a
+12 GB or 8 GB card would leave. This keeps the PCIe 4.0 x16 link and the
+compute of the RTX 4080 SUPER: real smaller cards often have a x8 link and
+fewer SMs, so expect lower numbers there.
+
+| | Experts cached | Before t/s | After t/s |
+|---|---|---|---|
+| 16 GB (real) | 4057, 91% hits | 56.9 | 65.2 |
+| ~12 GB (`DS4_QWEN4_CUDA_RESERVE_GB=4.75`) | 1630, 74% hits | 34.3 / 34.4 | 45.1 / 45.2 |
+| ~8 GB (`DS4_QWEN4_CUDA_RESERVE_GB=8.75`) | 0, host path | 24.6 / 24.5 | 25.5 / 24.4 |
+
+With no room for a cache the host path serves every expert by DMA, and
+the copy does not apply. Cold page cache, after dropping the GGUF with
+`posix_fadvise`: a whole run takes 26.7 s cold and 21.3 s warm before,
+23.3 s and 19.1 s after; generation is 53.8 and 56.9 t/s before, 60.5 and
+65.2 after. Every run produced the same text. Less system RAM was not
+tested.
+
 ### Comparison with llama.cpp
 
 llama.cpp `e922afc` on the same machine and GGUF, with `--n-cpu-moe 18` at
@@ -193,6 +239,7 @@ faster.
 | `DS4_QWEN4_CUDA_RESERVE_GB=X` | 0.75 | VRAM kept outside the cache |
 | `DS4_QWEN4_STREAM_STATS=1` | off | print hit rate and timing every 4000 calls |
 | `DS4_QWEN4_PREFILL_BOOST=N` | off | prefill long prompts in N-token chunks using VRAM lent by the expert cache (CUDA virtual memory) |
+| `DS4_QWEN4_ZC_FETCH=0` | on | read missing experts over PCIe inside the expert kernels instead of copying them first |
 
 `DS4_CUDA_END_STREAM_SYNC=1` is an upstream option, used in the
 measurements above.
@@ -201,7 +248,9 @@ measurements above.
 
 - Single CUDA GPU only; ROCm and multi-GPU streaming are not supported.
 - Tested on one machine (above), under WSL2, with the Q4_K GGUF only. The
-  BF16 GGUF and native Linux are untested.
+  BF16 GGUF and native Linux are untested. Smaller GPUs are only simulated
+  (above). Less system RAM than the routed experts (about 17 GiB for Q4_K)
+  is untested: misses would then be read from the SSD and speed will drop.
 - `--mtp` is measured with the CLI only (above); the server with `--mtp` is untested.
 - With `DS4_QWEN4_PREFILL_BOOST`, shrinking a full cache drops its tail slots
   regardless of how often they are used, so some hot experts are reloaded.

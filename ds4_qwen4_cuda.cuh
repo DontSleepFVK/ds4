@@ -3235,6 +3235,54 @@ __global__ void zc_resolve(const int *sel, int n, int layer_key, const ZEnt *tab
     B[2 * i] = z.p[2]; B[2 * i + 1] = NULL;
 }
 
+/* zc_resolve plus the copy of the selected experts that are not in the
+ * cache arenas: each block resolves the selection itself and copies its share
+ * of the missing experts (gate, up, down) into VRAM staging slots; block 0
+ * counts the uses and points the expert kernels at the staging copies, so
+ * they read VRAM only.  n <= MAXIDS <= blockDim.x. */
+__global__ void zc_resolve_fetch(const int *sel, int n, int layer_key, const ZEnt *tab, uint32_t *cnt,
+                                 const char **A, const char **B, const char *arena, uint64_t arena_bytes,
+                                 char *stg, uint64_t gb, uint64_t db) {
+    __shared__ ZEnt z[MAXIDS];
+    __shared__ int slot[MAXIDS];
+    __shared__ int nm;
+    const int i = threadIdx.x;
+    if (i < n) z[i] = tab[layer_key + sel[i]];
+    __syncthreads();
+    if (i == 0) {
+        int m = 0;
+        for (int j = 0; j < n; j++)
+            slot[j] = (z[j].p[0] >= arena && z[j].p[0] < arena + arena_bytes) ? -1 : m++;
+        nm = m;
+    }
+    __syncthreads();
+    if (blockIdx.x == 0 && i < n) {
+        atomicAdd(&cnt[layer_key + sel[i]], 1u);
+        const int s = slot[i];
+        const char *g = z[i].p[0], *u = z[i].p[1], *d = z[i].p[2];
+        if (s >= 0) {
+            char *base = stg + (uint64_t)s * (2 * gb + db);
+            g = base; u = base + gb; d = base + 2 * gb;
+        }
+        A[2 * i] = g; A[2 * i + 1] = u;
+        B[2 * i] = d; B[2 * i + 1] = NULL;
+    }
+    const int m = nm;
+    if (!m) return;
+    const uint64_t per = (2 * gb + db) / 16, total = (uint64_t)m * per;
+    for (uint64_t q = blockIdx.x * (uint64_t)blockDim.x + i; q < total; q += (uint64_t)gridDim.x * blockDim.x) {
+        const uint64_t s = q / per, off = (q % per) * 16;
+        int j = 0;
+        while (slot[j] != (int)s) j++;
+        const char *from = off < gb ? z[j].p[0] + off : off < 2 * gb ? z[j].p[1] + (off - gb) : z[j].p[2] + (off - 2 * gb);
+        *(int4 *)(stg + s * (2 * gb + db) + off) = *(const int4 *)from;
+    }
+}
+
+static int g_zfetch = -1;                       /* DS4_QWEN4_ZC_FETCH=0 disables */
+static char *g_zstg = NULL; static uint64_t g_zstg_n = 0;
+static int g_zfetch_blocks = 0;
+
 static bool zc_flush(std::vector<ZUpd> &q, cudaStream_t st) {
     size_t off = 0;
     while (off < q.size()) {
@@ -3643,6 +3691,30 @@ extern "C" int ds4_gpu_qwen4_moe_stream_tensor(
                 sw = weight(table->model_map, msize, shared_down_offset, row_bytes(shared_down_type, M) * K);
                 if (!sg || !su || !sw) return 0;
             }
+            if (qs::g_zfetch < 0) {
+                const char *zf = getenv("DS4_QWEN4_ZC_FETCH");
+                qs::g_zfetch = (zf && zf[0] == '0') ? 0 : 1;
+                /* 16-byte copies need 16-byte aligned experts. */
+                if (qs::g_zfetch && ((gb | db) % 16 || ((uintptr_t)zbase[0] | (uintptr_t)zbase[1] | (uintptr_t)zbase[2]) % 16))
+                    qs::g_zfetch = 0;
+                if (qs::g_zfetch) {
+                    int sms = 0;
+                    (void)cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, 0);
+                    qs::g_zfetch_blocks = sms > 0 ? sms * 4 : 160;
+                }
+                fprintf(stderr, "ds4: Qwen CUDA streaming: zero-copy misses copied to VRAM first %s%c", qs::g_zfetch ? "on" : "off", 10);
+            }
+            if (qs::g_zfetch && qs::g_zstg_n < n_ids) {
+                if (qs::g_zstg) { (void)cudaStreamSynchronize(s); (void)cudaFree(qs::g_zstg); }
+                qs::g_zstg = NULL; qs::g_zstg_n = 0;
+                if (cudaMalloc((void **)&qs::g_zstg, n_ids * (2 * gb + db)) == cudaSuccess) qs::g_zstg_n = n_ids;
+                else { (void)cudaGetLastError(); qs::g_zfetch = 0; }
+            }
+            if (qs::g_zfetch)
+                qs::zc_resolve_fetch<<<qs::g_zfetch_blocks, 256, 0, s>>>((const int *)selected->ptr, (int)n_ids,
+                    (int)(table->layer * 512), qs::g_dtab, qs::g_dcnt, qs::g_dA, qs::g_dB,
+                    qs::g_ag, (uint64_t)qs::g_n * qs::g_gb, qs::g_zstg, gb, db);
+            else
             qs::zc_resolve<<<1, qs::MAXIDS, 0, s>>>((const int *)selected->ptr, (int)n_ids, (int)(table->layer * 512),
                                                     qs::g_dtab, qs::g_dcnt, qs::g_dA, qs::g_dB);
             if (!launched()) return 0;
