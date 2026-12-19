@@ -16,10 +16,14 @@ every streamed variant generated the same 1000 tokens as upstream `main`.
 
 ```sh
 make CUDA_ARCH=sm_89          # your GPU's architecture
-DS4_QWEN4_NO_VISION=1 DS4_CUDA_END_STREAM_SYNC=1 \
+DS4_QWEN4_NO_VISION=1 DS4_CUDA_END_STREAM_SYNC=1 DS4_QWEN4_PREFILL_BOOST=4096 \
 ./ds4 -m gguf/Qwen4-35B-A3B-Q4_K-Routed-BF16.gguf --cuda --ssd-streaming \
       --ctx 32768 --prefill-chunk 1024
 ```
+
+Long prompts are read in 4096-token chunks: the expert cache lends its tail
+to the wider prefill buffers and gets it back, with its resident experts,
+before generation.
 
 `ds4-server` takes the same flags. The expert cache is sized automatically
 from the VRAM that is still free once the non-routed weights, the context
@@ -53,6 +57,14 @@ The host needs enough RAM to keep the routed experts in the page cache
   the unchanged resident kernels with the arenas as expert tensors.
 - **Prefill** copies the distinct experts of each chunk into a compact
   buffer and uses the resident batched kernels.
+- **Wider prefill** (`DS4_QWEN4_PREFILL_BOOST=N`, opt-in). The cache arenas
+  live in one reserved CUDA virtual address range, mapped in 32 MiB chunks.
+  A session prefill longer than `--prefill-chunk` unmaps the tail of the
+  cache, resizes only the batch transients to N rows, prefills in N-token
+  chunks, then restores the transients and maps the tail back. Slots stay
+  contiguous for the in-place kernels and the experts outside the tail stay
+  resident; the zero-copy tables are refilled after each resize. Without the
+  variable the arenas use `cudaMalloc` as before.
 - **No mid-token flush.** `ds4_gpu_flush_commands()` is a device-wide
   synchronization on CUDA, so the early flush that helps Metal only stalls
   the host; it is skipped when streaming on CUDA
@@ -109,6 +121,62 @@ With `--dump-frontier-logits-dir`, the full logits (248,320 values) at every
 frontier are bit-identical to upstream `main`, with zero-copy on and off.
 `make cpu` still builds without warnings.
 
+### Long prompts: `DS4_QWEN4_PREFILL_BOOST`
+
+Same machine, `DS4_QWEN4_NO_VISION=1 DS4_QWEN4_ZC=1 DS4_CUDA_END_STREAM_SYNC=1
+--ssd-streaming --prefill-chunk 1024`, one run per side, idle disk. The prompt
+is the first 112,000 characters of `speed-bench/promessi_sposi.txt`
+(32,667 tokens), `--ctx 40960 --nothink --temp 0 -n 300`:
+
+| | Prefill t/s | Generation t/s | Experts cached |
+| --- | ---: | ---: | ---: |
+| without the variable | 883 | 52.1 | 3915 |
+| `--prefill-chunk 4096`, without the variable | 1490 | 45.7 | 2924 |
+| `DS4_QWEN4_PREFILL_BOOST=4096` | 1830 | 52.6 | 2924, then 3814 |
+
+With a short prompt the boost does not engage: 54.7 t/s without the variable,
+54.6 with it, same 1000 tokens. `ds4-server`, a 16K request and then a 32K
+request from the same text, temperature 0, 200 tokens each (the second one
+shrinks a full, warm cache):
+
+| | 16K request | 32K request |
+| --- | ---: | ---: |
+| without the variable | 23.6 s | 34.5 s |
+| `--prefill-chunk 4096`, without the variable | 13.3 s | 18.2 s |
+| `DS4_QWEN4_PREFILL_BOOST=4096` | 14.4 s | 18.5 s |
+
+The boosted output is identical to the unpatched build at
+`--prefill-chunk 4096` (the 32K CLI run, and both server requests). The
+unpatched build itself can change text between chunk sizes (1024 and 2048
+differ here), because a different batch rounds differently. `make
+cuda-regression` and `make cpu` pass; `ds4_test --server`, `--long-context`
+(boost engaged) and `--tool-call-quality` pass with and without the
+variable, run with `DS4_TEST_SSD_STREAMING=1`. Not run: `--logprob-vectors`
+(the official vectors are DeepSeek Flash only) and a `ds4-bench` sweep
+(`ds4-bench` has its own prefill path, unchanged).
+
+### `--mtp`
+
+CLI, the command of the first table, 1000 tokens, two runs per side
+alternated: 56.9 and 57.2 t/s without `--mtp`, 82.5 and 80.7 with it, same
+text byte for byte. `--mtp-draft 2` gives no further gain.
+
+### Comparison with llama.cpp
+
+llama.cpp `e922afc` on the same machine and GGUF, with `--n-cpu-moe 18` at
+32K context (lower values overflow the VRAM), two runs per side:
+
+| | this branch | llama.cpp |
+| --- | ---: | ---: |
+| generation, 1000 tokens, ctx 32K | 56.9 / 57.2 | 54.9 / 54.8 (`llama-server`) |
+| with MTP | 82.5 / 80.7, same text | 78.2 / 79.2, text changes |
+| prefill, 32,667-token real text | 912 / 896 | 1067 / 1090 (`llama-completion`) |
+| same, `DS4_QWEN4_PREFILL_BOOST=4096` | 1830 | |
+
+Generation is a tie. With `--prefill-chunk 1024` alone llama.cpp reads a long
+prompt 17-20% faster; with the boost this branch reads it about 1.7 times
+faster.
+
 ## Options
 
 | Variable | Default | Effect |
@@ -124,6 +192,7 @@ frontier are bit-identical to upstream `main`, with zero-copy on and off.
 | `DS4_QWEN4_CUDA_CACHE_GB=X` | auto | cap the expert cache |
 | `DS4_QWEN4_CUDA_RESERVE_GB=X` | 0.75 | VRAM kept outside the cache |
 | `DS4_QWEN4_STREAM_STATS=1` | off | print hit rate and timing every 4000 calls |
+| `DS4_QWEN4_PREFILL_BOOST=N` | off | prefill long prompts in N-token chunks using VRAM lent by the expert cache (CUDA virtual memory) |
 
 `DS4_CUDA_END_STREAM_SYNC=1` is an upstream option, used in the
 measurements above.
@@ -133,7 +202,9 @@ measurements above.
 - Single CUDA GPU only; ROCm and multi-GPU streaming are not supported.
 - Tested on one machine (above), under WSL2, with the Q4_K GGUF only. The
   BF16 GGUF and native Linux are untested.
-- `--mtp` is untested on this branch.
+- `--mtp` is measured with the CLI only (above); the server with `--mtp` is untested.
+- With `DS4_QWEN4_PREFILL_BOOST`, shrinking a full cache drops its tail slots
+  regardless of how often they are used, so some hot experts are reloaded.
 - Speed depends on how much of the routed experts fit in VRAM and on PCIe
   bandwidth.
 

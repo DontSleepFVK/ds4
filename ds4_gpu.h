@@ -3642,6 +3642,8 @@ int  ds4_gpu_decode_graph_begin(const ds4_decode_graph_key *key);
 int  ds4_gpu_decode_graph_end(const ds4_decode_graph_key *key);
 void ds4_gpu_decode_graph_abort(const ds4_decode_graph_key *key);
 void ds4_gpu_decode_graphs_invalidate(void);
+void ds4_gpu_qwen4_stream_shrink(uint64_t bytes);
+void ds4_gpu_qwen4_stream_regrow(void);
 
 /* Qwen3.8-Flash-Next kernels (metal/qwen4.metal).  Weights are model-map
  * offsets; f32 transients unless noted.  Layouts: residual [T][hc*E],

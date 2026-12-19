@@ -62219,42 +62219,17 @@ static ds4_gpu_tensor *qwen4_graph_alloc_f32(uint64_t n) {
  * tensor per layer and this graph takes slot's view of it.  A batched decode
  * then advances all its rows with one dispatch; without a pool each session
  * keeps its own tensors and the batch falls back to a dispatch per row. */
-static bool qwen4_graph_alloc(ds4_qwen4_gpu_graph *g, const ds4_weights *w, uint32_t ctx_cap, uint32_t cap_tokens,
-                              bool mtp, const ds4_qwen4_gpu_graph *shared,
-                              ds4_gpu_tensor *const *state_pool,
-                              ds4_gpu_tensor *const *hist_pool, uint32_t slot) {
-    memset(g, 0, sizeof(*g));
-    if (!qwen4_graph_weights_supported(w)) return false;
-    mtp = mtp && DS4_N_NEXTN_PREDICT != 0;
-    const uint64_t E = DS4_N_EMBD, hc = DS4_N_HC, hc_dim = E * hc, T = cap_tokens;
+static ds4_gpu_tensor *qwen4_graph_alloc_f32(uint64_t n);
+/* The transients sized by the prefill batch: DS4_QWEN4_SCRATCH_FIELDS. */
+static bool qwen4_graph_alloc_scratch(ds4_qwen4_gpu_graph *g, uint64_t T) {
+    const uint64_t E = DS4_N_EMBD, hc = DS4_N_HC, hc_dim = E * hc;
     const uint64_t conv_dim = DS4_N_LIN_CONV_DIM;
     const uint64_t v_dim = (uint64_t)DS4_N_LIN_V_HEAD * DS4_N_LIN_HEAD_DIM;
     const uint64_t q_dim = (uint64_t)DS4_N_HEAD * DS4_N_HEAD_DIM;
     const uint64_t kv_dim = (uint64_t)DS4_N_HEAD_KV * DS4_N_HEAD_DIM;
     const uint64_t iq_dim = (uint64_t)DS4_N_INDEXER_HEAD * DS4_N_INDEXER_HEAD_DIM;
-    g->ctx_cap = ctx_cap;
-    g->cap_tokens = cap_tokens;
-    g->k_blocks = DS4_N_INDEXER_TOP_K / 4u;
-    g->n_logit_rows = mtp ? 3u : 1u;
-    g->n_block_cap = ctx_cap / 4u + 1u;
-    static bool warned_ctx = false;
-    if (!warned_ctx && g_qwen4_native_ctx && ctx_cap > g_qwen4_native_ctx && !g_qwen4_rope_yarn) {
-        warned_ctx = true;
-        fprintf(stderr, "ds4: context %u exceeds the native %u tokens; prompts past that need "
-                "DS4_QWEN4_YARN_FACTOR (see README)\n", ctx_cap, g_qwen4_native_ctx);
-    }
-    g->sel_stride = g->k_blocks * 4u + 4u;
-
     bool ok = true;
-    g->owns_scratch = shared == NULL;
 #define QWEN4_ALLOC(field_, n_) do { g->field_ = qwen4_graph_alloc_f32(n_); ok = ok && g->field_; } while (0)
-    if (shared) {
-#define QWEN4_BORROW(field_) g->field_ = shared->field_;
-        DS4_QWEN4_SCRATCH_FIELDS(QWEN4_BORROW)
-#undef QWEN4_BORROW
-        g->host_row = shared->host_row;
-        goto private_state;
-    }
     QWEN4_ALLOC(R, T * hc_dim);
     QWEN4_ALLOC(xn, T * hc_dim);
     QWEN4_ALLOC(lo, T * DS4_N_HC_LOWRANK);
@@ -62301,6 +62276,70 @@ static bool qwen4_graph_alloc(ds4_qwen4_gpu_graph *g, const ds4_weights *w, uint
     QWEN4_ALLOC(sh_out, T * E);
     QWEN4_ALLOC(hc_u, T * hc_dim);
     QWEN4_ALLOC(hc_lo_act, T * DS4_N_HC_LOWRANK);
+#undef QWEN4_ALLOC
+    return ok;
+}
+
+/* Re-size the batch transients to T rows (owned scratch only).  Decode graph
+ * replays hold the old addresses, so they are dropped first. */
+static bool qwen4_graph_rescratch(ds4_qwen4_gpu_graph *g, uint32_t T) {
+    if (!g->owns_scratch) return false;
+#if !defined(__APPLE__) && !defined(DS4_ROCM_BUILD) && !defined(DS4_NO_GPU)
+    ds4_gpu_decode_graphs_invalidate();
+#endif
+    ds4_gpu_tensor **scratch[] = {
+#define QWEN4_SCRATCH_PTR(field_) &g->field_,
+        DS4_QWEN4_SCRATCH_FIELDS(QWEN4_SCRATCH_PTR)
+#undef QWEN4_SCRATCH_PTR
+    };
+    for (size_t i = 0; i < sizeof(scratch) / sizeof(scratch[0]); i++) {
+        ds4_gpu_tensor_free(*scratch[i]);
+        *scratch[i] = NULL;
+    }
+    free(g->host_row); free(g->host_pos3);
+    g->host_row = xmalloc((uint64_t)T * DS4_N_EMBD * DS4_N_HC * sizeof(float));
+    g->host_pos3 = xmalloc((uint64_t)T * 4u * sizeof(uint32_t));
+    g->cap_tokens = T;
+    return qwen4_graph_alloc_scratch(g, T);
+}
+
+static bool qwen4_graph_alloc(ds4_qwen4_gpu_graph *g, const ds4_weights *w, uint32_t ctx_cap, uint32_t cap_tokens,
+                              bool mtp, const ds4_qwen4_gpu_graph *shared,
+                              ds4_gpu_tensor *const *state_pool,
+                              ds4_gpu_tensor *const *hist_pool, uint32_t slot) {
+    memset(g, 0, sizeof(*g));
+    if (!qwen4_graph_weights_supported(w)) return false;
+    mtp = mtp && DS4_N_NEXTN_PREDICT != 0;
+    const uint64_t E = DS4_N_EMBD, hc = DS4_N_HC, hc_dim = E * hc, T = cap_tokens;
+    const uint64_t conv_dim = DS4_N_LIN_CONV_DIM;
+    const uint64_t v_dim = (uint64_t)DS4_N_LIN_V_HEAD * DS4_N_LIN_HEAD_DIM;
+    const uint64_t q_dim = (uint64_t)DS4_N_HEAD * DS4_N_HEAD_DIM;
+    const uint64_t kv_dim = (uint64_t)DS4_N_HEAD_KV * DS4_N_HEAD_DIM;
+    const uint64_t iq_dim = (uint64_t)DS4_N_INDEXER_HEAD * DS4_N_INDEXER_HEAD_DIM;
+    g->ctx_cap = ctx_cap;
+    g->cap_tokens = cap_tokens;
+    g->k_blocks = DS4_N_INDEXER_TOP_K / 4u;
+    g->n_logit_rows = mtp ? 3u : 1u;
+    g->n_block_cap = ctx_cap / 4u + 1u;
+    static bool warned_ctx = false;
+    if (!warned_ctx && g_qwen4_native_ctx && ctx_cap > g_qwen4_native_ctx && !g_qwen4_rope_yarn) {
+        warned_ctx = true;
+        fprintf(stderr, "ds4: context %u exceeds the native %u tokens; prompts past that need "
+                "DS4_QWEN4_YARN_FACTOR (see README)\n", ctx_cap, g_qwen4_native_ctx);
+    }
+    g->sel_stride = g->k_blocks * 4u + 4u;
+
+    bool ok = true;
+    g->owns_scratch = shared == NULL;
+#define QWEN4_ALLOC(field_, n_) do { g->field_ = qwen4_graph_alloc_f32(n_); ok = ok && g->field_; } while (0)
+    if (shared) {
+#define QWEN4_BORROW(field_) g->field_ = shared->field_;
+        DS4_QWEN4_SCRATCH_FIELDS(QWEN4_BORROW)
+#undef QWEN4_BORROW
+        g->host_row = shared->host_row;
+        goto private_state;
+    }
+    ok = qwen4_graph_alloc_scratch(g, T);
     g->host_row = xmalloc(T * hc_dim * sizeof(float));
 
 private_state:
@@ -84901,6 +84940,27 @@ static int ds4_session_sync_internal(ds4_session *s, const ds4_tokens *prompt, c
         /* A one-token prefill tail is still a prompt row. Speculative verify
          * batches, despite having multiple rows, must never overwrite dumps. */
         s->qwen4_graph.dump_prompt_rows = true;
+        const uint32_t boost_base = s->qwen4_graph.cap_tokens;
+        bool boosted = false;
+#if !defined(__APPLE__) && !defined(DS4_ROCM_BUILD) && !defined(DS4_NO_GPU)
+        {
+            const char *bv = getenv("DS4_QWEN4_PREFILL_BOOST");
+            uint32_t boost = bv && bv[0] ? (uint32_t)strtoul(bv, NULL, 10) : 0u;
+            if (boost > (uint32_t)s->ctx_size) boost = (uint32_t)s->ctx_size;
+            if (boost > boost_base && s->qwen4_graph.ssd_streaming && s->qwen4_graph.owns_scratch &&
+                prompt->len - start > (int)boost_base) {
+                const uint64_t cur = qwen4_graph_scratch_bytes(&s->qwen4_graph);
+                ds4_gpu_qwen4_stream_shrink(cur / boost_base * (boost - boost_base) + ((uint64_t)512 << 20));
+                if (!qwen4_graph_rescratch(&s->qwen4_graph, boost)) {
+                    snprintf(err, errlen, "Qwen3.8 prefill boost to %u rows failed", boost);
+                    if (!qwen4_graph_rescratch(&s->qwen4_graph, boost_base)) ds4_die("cannot restore Qwen prefill scratch");
+                    return 1;
+                }
+                boosted = true;
+                fprintf(stderr, "ds4: Qwen prefill boost: %u-token chunks for this prompt, then %u%c", boost, boost_base, 10);
+            }
+        }
+#endif
         qwen4_ple_prefetch prefetch = {0};
         const uint64_t prefetch_bytes = (uint64_t)s->qwen4_graph.cap_tokens *
                                         DS4_N_EMBD * sizeof(float);
@@ -85007,6 +85067,13 @@ static int ds4_session_sync_internal(ds4_session *s, const ds4_tokens *prompt, c
             if (s->progress) s->progress(s->progress_ud, "prefill_chunk", i, prompt->len);
         }
         free(prefetch.rows);
+#if !defined(__APPLE__) && !defined(DS4_ROCM_BUILD) && !defined(DS4_NO_GPU)
+        if (boosted) {
+            if (!qwen4_graph_rescratch(&s->qwen4_graph, boost_base)) ds4_die("cannot restore Qwen prefill scratch");
+            ds4_gpu_qwen4_stream_regrow();
+        }
+#endif
+        (void)boosted;
         s->qwen4_graph.vis_spans = NULL;
         s->qwen4_graph.vis_span_count = 0;
         s->qwen4_graph.dump_prompt_rows = false;

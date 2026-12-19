@@ -2583,6 +2583,7 @@ extern "C" int ds4_gpu_qwen4_attn_decode_tensor(ds4_gpu_tensor *out, const ds4_g
 #include <sys/mman.h>
 #include <cstdio>
 
+#include <cuda.h>
 namespace qwen4_stream_cuda {
 static uint64_t g_gb = 0, g_db = 0, g_sb = 0;          /* gate/up, down, slot bytes */
 static uint32_t g_n = 0;                                /* slots in VRAM */
@@ -2693,10 +2694,118 @@ static bool grow_buf(void **p, uint64_t *have, uint64_t need) {
     return true;
 }
 
+/* Optional virtual-memory arenas (DS4_QWEN4_PREFILL_BOOST): one reserved
+ * address range per arena with physical memory mapped in chunks, so the slot
+ * count can shrink for a wide prefill and grow back without moving the
+ * experts that stay resident. */
+struct VArena { CUdeviceptr va = 0; size_t reserved = 0, mapped = 0; std::vector<CUmemGenericAllocationHandle> h; };
+static int g_vmm = -1;
+static VArena g_va[3];
+static size_t g_vchunk = 0;
+static int g_vdev = 0;
+static CUresult (*p_cuMemCreate)(CUmemGenericAllocationHandle *, size_t, const CUmemAllocationProp *, unsigned long long);
+static CUresult (*p_cuMemRelease)(CUmemGenericAllocationHandle);
+static CUresult (*p_cuMemMap)(CUdeviceptr, size_t, size_t, CUmemGenericAllocationHandle, unsigned long long);
+static CUresult (*p_cuMemUnmap)(CUdeviceptr, size_t);
+static CUresult (*p_cuMemSetAccess)(CUdeviceptr, size_t, const CUmemAccessDesc *, size_t);
+static CUresult (*p_cuMemAddressReserve)(CUdeviceptr *, size_t, size_t, CUdeviceptr, unsigned long long);
+static CUresult (*p_cuMemAddressFree)(CUdeviceptr, size_t);
+static CUresult (*p_cuMemGetAllocationGranularity)(size_t *, const CUmemAllocationProp *, CUmemAllocationGranularity_flags);
+static CUresult (*p_cuDeviceGetAttribute)(int *, CUdevice_attribute, CUdevice);
+static void *drv_sym(const char *name) {
+    void *p = NULL;
+    cudaDriverEntryPointQueryResult q;
+    if (cudaGetDriverEntryPoint(name, &p, cudaEnableDefault, &q) != cudaSuccess || q != cudaDriverEntryPointSuccess) {
+        (void)cudaGetLastError();
+        return NULL;
+    }
+    return p;
+}
+static CUmemAllocationProp vprop(void) {
+    CUmemAllocationProp p;
+    memset(&p, 0, sizeof(p));
+    p.type = CU_MEM_ALLOCATION_TYPE_PINNED;
+    p.location.type = CU_MEM_LOCATION_TYPE_DEVICE;
+    p.location.id = g_vdev;
+    return p;
+}
+static bool vmm_on(void) {
+    if (g_vmm >= 0) return g_vmm == 1;
+    g_vmm = 0;
+    const char *b = getenv("DS4_QWEN4_PREFILL_BOOST");
+    if (!b || atoi(b) <= 0) return false;
+#define DS4_VSYM(n_) *(void **)&p_##n_ = drv_sym(#n_); if (!p_##n_) return false;
+    DS4_VSYM(cuMemCreate) DS4_VSYM(cuMemRelease) DS4_VSYM(cuMemMap) DS4_VSYM(cuMemUnmap)
+    DS4_VSYM(cuMemSetAccess) DS4_VSYM(cuMemAddressReserve) DS4_VSYM(cuMemAddressFree)
+    DS4_VSYM(cuMemGetAllocationGranularity) DS4_VSYM(cuDeviceGetAttribute)
+#undef DS4_VSYM
+    if (cudaGetDevice(&g_vdev) != cudaSuccess) { (void)cudaGetLastError(); return false; }
+    int sup = 0;
+    if (p_cuDeviceGetAttribute(&sup, CU_DEVICE_ATTRIBUTE_VIRTUAL_MEMORY_MANAGEMENT_SUPPORTED, (CUdevice)g_vdev) != CUDA_SUCCESS || !sup)
+        return false;
+    const CUmemAllocationProp p = vprop();
+    size_t gran = 0;
+    if (p_cuMemGetAllocationGranularity(&gran, &p, CU_MEM_ALLOC_GRANULARITY_MINIMUM) != CUDA_SUCCESS || !gran) return false;
+    g_vchunk = ((((size_t)32 << 20) + gran - 1) / gran) * gran;
+    g_vmm = 1;
+    fprintf(stderr, "ds4: Qwen CUDA streaming: expert cache in virtual memory (%zu MiB chunks)%c", g_vchunk >> 20, 10);
+    return true;
+}
+static bool vreserve(VArena &a, size_t bytes) {
+    a.reserved = (bytes + g_vchunk - 1) / g_vchunk * g_vchunk;
+    a.mapped = 0; a.h.clear();
+    return p_cuMemAddressReserve(&a.va, a.reserved, 0, 0, 0) == CUDA_SUCCESS;
+}
+static bool vmap(VArena &a, size_t bytes) {
+    const size_t need = (bytes + g_vchunk - 1) / g_vchunk * g_vchunk;
+    if (need > a.reserved) return false;
+    const CUmemAllocationProp p = vprop();
+    CUmemAccessDesc d;
+    memset(&d, 0, sizeof(d));
+    d.location = p.location;
+    d.flags = CU_MEM_ACCESS_FLAGS_PROT_READWRITE;
+    while (a.mapped < need) {
+        CUmemGenericAllocationHandle h;
+        if (p_cuMemCreate(&h, g_vchunk, &p, 0) != CUDA_SUCCESS) return false;
+        if (p_cuMemMap(a.va + a.mapped, g_vchunk, 0, h, 0) != CUDA_SUCCESS) { p_cuMemRelease(h); return false; }
+        if (p_cuMemSetAccess(a.va + a.mapped, g_vchunk, &d, 1) != CUDA_SUCCESS) {
+            p_cuMemUnmap(a.va + a.mapped, g_vchunk); p_cuMemRelease(h); return false;
+        }
+        a.h.push_back(h);
+        a.mapped += g_vchunk;
+    }
+    return true;
+}
+static void vunmap(VArena &a, size_t bytes) {
+    const size_t keep = (bytes + g_vchunk - 1) / g_vchunk * g_vchunk;
+    while (a.mapped > keep && !a.h.empty()) {
+        a.mapped -= g_vchunk;
+        p_cuMemUnmap(a.va + a.mapped, g_vchunk);
+        p_cuMemRelease(a.h.back());
+        a.h.pop_back();
+    }
+}
+static void vfree(VArena &a) {
+    vunmap(a, 0);
+    if (a.va) p_cuMemAddressFree(a.va, a.reserved);
+    a.va = 0; a.reserved = 0;
+}
+/* Map n slots in all three arenas; false leaves the previous mapping size. */
+static bool vmap_slots(uint64_t n) {
+    return vmap(g_va[0], n * g_gb) && vmap(g_va[1], n * g_gb) && vmap(g_va[2], n * g_db);
+}
+static void vunmap_slots(uint64_t n) {
+    vunmap(g_va[0], n * g_gb); vunmap(g_va[1], n * g_gb); vunmap(g_va[2], n * g_db);
+}
+
 static void release_all(void) {
+    if (g_vmm == 1 && g_va[0].va) {
+        for (int k = 0; k < 3; k++) vfree(g_va[k]);
+    } else {
     if (g_ag) (void)cudaFree(g_ag);
     if (g_au) (void)cudaFree(g_au);
     if (g_ad) (void)cudaFree(g_ad);
+    }
     g_ag = g_au = g_ad = NULL; g_n = 0;
     g_key.clear(); g_tick.clear(); g_map.clear(); g_flat.clear();
     for (int r = 0; r < RING; r++) {
@@ -2723,7 +2832,20 @@ static void init(uint64_t gb, uint64_t db) {
         const uint64_t cap = (uint64_t)(strtod(cap_env, NULL) * 1073741824.0) / g_sb;
         if (cap < n) n = cap;
     }
-    while (n >= 64) {
+    if (vmm_on()) {
+        size_t vf = 0, vt = 0;
+        if (cudaMemGetInfo(&vf, &vt) != cudaSuccess) { (void)cudaGetLastError(); vt = 0; }
+        const uint64_t vmax = vt / g_sb + 1;
+        bool vok = vt && vreserve(g_va[0], vmax * gb) && vreserve(g_va[1], vmax * gb) && vreserve(g_va[2], vmax * db);
+        while (vok && n >= 64 && !vmap_slots(n)) { (void)cudaGetLastError(); vunmap_slots(0); n = n * 7 / 8; }
+        if (vok && n >= 64) {
+            g_ag = (char *)g_va[0].va; g_au = (char *)g_va[1].va; g_ad = (char *)g_va[2].va;
+        } else {
+            for (int k = 0; k < 3; k++) if (g_va[k].va) vfree(g_va[k]);
+            g_vmm = 0;
+        }
+    }
+    while (!g_ag && n >= 64) {
         void *a = NULL, *b = NULL, *c = NULL;
         if (cudaMalloc(&a, n * gb) == cudaSuccess && cudaMalloc(&b, n * gb) == cudaSuccess &&
             cudaMalloc(&c, n * db) == cudaSuccess) {
@@ -3384,6 +3506,66 @@ extern "C" int ds4_gpu_qwen4_cuda_vram_info(uint64_t *free_bytes, uint64_t *tota
     if (free_bytes) *free_bytes = (uint64_t)f;
     if (total_bytes) *total_bytes = (uint64_t)t;
     return 1;
+}
+
+static void stream_reset_zc_and_compact(void) {
+    namespace qs = qwen4_stream_cuda;
+    if (qs::g_cg) { (void)cudaFree(qs::g_cg); (void)cudaFree(qs::g_cu); (void)cudaFree(qs::g_cd); }
+    qs::g_cg = qs::g_cu = qs::g_cd = NULL; qs::g_ccap = 0;
+    std::fill(qs::g_zlayer.begin(), qs::g_zlayer.end(), (uint8_t)0);
+    qs::g_zpin.clear();
+    qs::g_upd_s.clear(); qs::g_upd_p.clear();
+    for (int r = 0; r < 4; r++) qs::g_upd_used[r] = false;
+    qs::g_cnt_pending = qs::g_zd_pending = false;
+    qs::g_last_layer = UINT32_MAX; qs::g_zlate_on = false;
+}
+
+/* Give `bytes` of the expert cache back for a wider prefill workspace.
+ * Virtual-memory caches drop only their tail slots; otherwise the whole
+ * cache is freed and re-created later.  A cache not created yet sizes itself
+ * from the memory left once the wide workspace exists. */
+extern "C" void ds4_gpu_qwen4_stream_shrink(uint64_t bytes) {
+    namespace qs = qwen4_stream_cuda;
+    (void)cudaDeviceSynchronize();
+    if (qs::g_init && qs::g_vmm == 1 && qs::g_n) {
+        uint64_t drop = (bytes + qs::g_sb - 1) / qs::g_sb;
+        if (drop + 64 > qs::g_n) drop = qs::g_n > 64 ? qs::g_n - 64 : 0;
+        const uint32_t keep = qs::g_n - (uint32_t)drop;
+        for (uint32_t v = keep; v < qs::g_n; v++)
+            if (qs::g_key[v] >= 0) qs::set_slot(qs::g_key[v], -1);
+        qs::g_key.resize(keep); qs::g_tick.resize(keep);
+        qs::g_n = keep;
+        qs::vunmap_slots(keep);
+        fprintf(stderr, "ds4: Qwen CUDA streaming: expert cache shrunk to %u slots for prefill%c", keep, 10);
+    } else if (qs::g_init) {
+        qs::release_all();
+    }
+    stream_reset_zc_and_compact();
+}
+
+/* After the wide prefill: map the freed memory back as cache slots. */
+extern "C" void ds4_gpu_qwen4_stream_regrow(void) {
+    namespace qs = qwen4_stream_cuda;
+    (void)cudaDeviceSynchronize();
+    stream_reset_zc_and_compact();
+    if (!qs::g_init || qs::g_vmm != 1) return;
+    size_t f = 0, t = 0;
+    if (cudaMemGetInfo(&f, &t) != cudaSuccess) { (void)cudaGetLastError(); return; }
+    uint64_t reserve = (uint64_t)768 << 20;
+    const char *r = getenv("DS4_QWEN4_CUDA_RESERVE_GB");
+    if (r && r[0]) reserve = (uint64_t)(strtod(r, NULL) * 1073741824.0);
+    uint64_t n = qs::g_n + (f > reserve ? (f - reserve) / qs::g_sb : 0);
+    const char *cap_env = getenv("DS4_QWEN4_CUDA_CACHE_GB");
+    if (cap_env && cap_env[0]) {
+        const uint64_t cap = (uint64_t)(strtod(cap_env, NULL) * 1073741824.0) / qs::g_sb;
+        if (cap < n) n = cap;
+    }
+    while (n > qs::g_n && !qs::vmap_slots(n)) { (void)cudaGetLastError(); n = qs::g_n + (n - qs::g_n) * 7 / 8; }
+    if (n <= qs::g_n) { qs::vunmap_slots(qs::g_n); return; }
+    qs::vunmap_slots(n);
+    qs::g_key.resize(n, -1); qs::g_tick.resize(n, 0);
+    qs::g_n = (uint32_t)n;
+    fprintf(stderr, "ds4: Qwen CUDA streaming: expert cache grown back to %u slots%c", qs::g_n, 10);
 }
 
 extern "C" int ds4_gpu_qwen4_moe_stream_tensor(
