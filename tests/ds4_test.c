@@ -112,6 +112,8 @@ static ds4_engine *test_open_engine(bool quality) {
         .model_path = test_model_path(),
         .backend = test_model_backend(),
         .quality = quality,
+        /* Streaming sizes its expert cache for this context at open time. */
+        .context_size = (int)test_env_u32("DS4_TEST_CTX"),
         .ssd_streaming = test_env_bool("DS4_TEST_SSD_STREAMING"),
         .ssd_streaming_cold = test_env_bool("DS4_TEST_SSD_STREAMING_COLD"),
         .ssd_streaming_cache_experts =
@@ -7402,6 +7404,7 @@ static void test_print_help(const char *prog) {
     puts("  DS4_TEST_SSD_STREAMING_CACHE_GB=N  Streaming routed expert cache in GiB.");
     puts("  DS4_TEST_SSD_STREAMING_CACHE_EXPERTS=N  Streaming routed expert cache count.");
     puts("  DS4_TEST_SSD_STREAMING_COLD=1  Skip streaming hot expert preload.");
+    puts("  DS4_TEST_CTX=N             Context the engine sizes streaming memory for.");
     puts("  DS4_METAL_DISABLE_STREAMING_COLD_DECODE_PREFILL=1  Force canonical streamed cold prefill.");
     puts("  DS4_TEST_SNAPSHOT_PROMPT=FILE  Prompt for the session snapshot round trip.");
     puts("  DS4_TEST_SNAPSHOT_CTX=N        Context for the session snapshot round trip.");

@@ -15,7 +15,7 @@ every streamed variant generated the same 1000 tokens as upstream `main`.
 ## Usage
 
 ```sh
-make CUDA_ARCH=sm_89          # your GPU's architecture
+make cuda CUDA_ARCH=sm_89     # your GPU's architecture
 DS4_QWEN4_NO_VISION=1 DS4_CUDA_END_STREAM_SYNC=1 DS4_QWEN4_PREFILL_BOOST=4096 \
 ./ds4 -m gguf/Qwen4-35B-A3B-Q4_K-Routed-BF16.gguf --cuda --ssd-streaming \
       --ctx 32768 --prefill-chunk 1024
@@ -27,9 +27,9 @@ before generation.
 
 `ds4-server` takes the same flags. The expert cache is sized automatically
 from the VRAM that is still free once the non-routed weights, the context
-and the prefill buffers are allocated, minus 0.75 GiB for the compact
-prefill copy. The startup log reports
-it, for example `3669 experts cached in VRAM (6.05 GiB)`.
+and the prefill buffers are allocated, minus a 0.75 GiB reserve
+(`DS4_QWEN4_CUDA_RESERVE_GB`) for prefill's compact expert copy and slack.
+The startup log reports it, for example `3669 experts cached in VRAM (6.05 GiB)`.
 
 The host needs enough RAM to keep the routed experts in the page cache
 (about 17 GiB for Q4_K), otherwise every cache miss becomes an SSD read.
@@ -158,8 +158,9 @@ differ here), because a different batch rounds differently. `make
 cuda-regression` and `make cpu` pass; `ds4_test --server`, `--long-context`
 (boost engaged) and `--tool-call-quality` pass with and without the
 variable, run with `DS4_TEST_SSD_STREAMING=1`. Not run: `--logprob-vectors`
-(the official vectors are DeepSeek Flash only) and a `ds4-bench` sweep
-(`ds4-bench` has its own prefill path, unchanged).
+(the vectors cover DeepSeek V4 Flash and GLM, not Qwen4) and a `ds4-bench`
+sweep with the variable set (`ds4-bench` prefills through the same session
+path, so the boost engages when a step is longer than `--prefill-chunk`).
 
 ### `--mtp`
 
@@ -256,10 +257,27 @@ measurements above.
   regardless of how often they are used, so some hot experts are reloaded.
 - Speed depends on how much of the routed experts fit in VRAM and on PCIe
   bandwidth.
+- The CUDA expert cache ignores `--ssd-streaming-cache-experts` and the other
+  cache-size flags: it takes the free VRAM minus the reserve. Cap it with
+  `DS4_QWEN4_CUDA_CACHE_GB`.
 
 ## Related work
 
-- Upstream PR #1403 caches Qwen4 decode weights and routed experts on CUDA
-  for GPUs where the model fits.
+- Upstream CUDA already page-locks the model mapping with `cudaHostRegister`
+  (mapped, read-only), and its kernels read weights that are not in VRAM over
+  PCIe. The zero-copy reads here use the same mechanism.
+- Upstream PR #1403 (opened before this work) caches Qwen4 decode weights and
+  routed experts in VRAM behind `--cuda-qwen4-cache`, measured on an 8 GiB card.
+  It already plans hits and misses on the GPU without a host round trip, with
+  round-robin replacement, and a kernel copies misses from the registered host
+  mapping into cache slots. Here the resolving kernel also copies misses, but
+  into a staging area; cache slots are refilled once per token by promoting
+  the most used experts.
+- Upstream PR #1064 (DeepSeek V4, closed) copied streamed experts to the GPU by
+  DMA from host memory registered with `cudaHostRegister`, as the expert copies
+  here do (host decode path, per-token promotion, prefill).
+- Upstream PR #1180 (DeepSeek V4.1, SSD streaming) keeps an expert-to-slot
+  table on the GPU and resolves the router's choice with a kernel, skipping the
+  per-layer host round trip, as the zero-copy decode path here does for Qwen4.
 - [neutronstar](https://github.com/giannisanni/neutronstar) streams GLM and
   DeepSeek experts on a 16 GB CUDA card with LFU caching and prefetch.

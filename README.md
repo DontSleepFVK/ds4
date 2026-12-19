@@ -9,8 +9,9 @@
 > generation and long-prompt reading fast.
 > See [Qwen4-35B SSD streaming on CUDA](docs/QWEN4_CUDA_SSD_STREAMING.md)
 > for usage, measurements, limits and a comparison with llama.cpp, and
-> [the changes against upstream](https://github.com/DontSleepFVK/ds4/compare/e87db23...qwen4-cuda-ssd-streaming).
-> Everything else is [antirez/ds4](https://github.com/antirez/ds4) unchanged.
+> [the changes against upstream](https://github.com/antirez/ds4/compare/main...DontSleepFVK:ds4:qwen4-cuda-ssd-streaming).
+> Apart from a few small changes listed there, everything else is
+> [antirez/ds4](https://github.com/antirez/ds4).
 
 **DwarfStar** aims to be the best way to run a few excellent large
 language models on consumer hardware (that is, hardware that people
